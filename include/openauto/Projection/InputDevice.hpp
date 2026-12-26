@@ -20,8 +20,13 @@
 
 #include <QObject>
 #include <QKeyEvent>
+#include <QPointF>
 #include "IInputDevice.hpp"
 #include "openauto/Configuration/IConfiguration.hpp"
+
+class QWidget;
+class QMouseEvent;
+class QTouchEvent;
 
 namespace openauto
 {
@@ -45,11 +50,13 @@ public:
 
 private:
     void setVideoGeometry();
+    bool isKeyEventAllowed(QObject* obj, QWidget* activeArea) const;
+    bool shouldHandleInputEvent(QObject* obj, QWidget* activeArea, const QPointF* localPos, const QPointF* globalPos, QPointF* outAreaPos) const;
     bool handleKeyEvent(QEvent* event, QKeyEvent* key);
     void dispatchKeyEvent(ButtonEvent event);
     bool handleTouchEvent(QEvent* event);
-    bool handleMouseEvent(QMouseEvent* event);
-    bool handleQTouchEvent(QTouchEvent* event);
+    bool handleMouseEvent(QMouseEvent* event, const QPointF& areaPos);
+    bool handleQTouchEvent(QTouchEvent* event, const QPointF& areaPos);
 
     QObject& parent_;
     configuration::IConfiguration::Pointer configuration_;

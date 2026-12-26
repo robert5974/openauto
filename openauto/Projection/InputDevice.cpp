@@ -23,12 +23,47 @@
 #include <QMouseEvent>
 #include <QTouchEvent>
 #include <QWidget>
+#include <QWindow>
 #include <algorithm>
 
 namespace openauto
 {
 namespace projection
 {
+
+namespace
+{
+bool isFloatingHomeWidget(QWidget* widget)
+{
+    for(QWidget* p = widget; p != nullptr; p = p->parentWidget())
+    {
+        if(p->objectName() == "FloatingHomeButton" || p->property("isFloatingHome").toBool())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isWindowOwnedByActiveArea(QWindow* targetWin, QWidget* activeArea)
+{
+    for(QObject* p = targetWin->parent(); p != nullptr; p = p->parent())
+    {
+        if(p == activeArea)
+        {
+            return true;
+        }
+        if(QWidget* pw = qobject_cast<QWidget*>(p))
+        {
+            if(pw == activeArea || activeArea->isAncestorOf(pw))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+}
 
 InputDevice::InputDevice(QObject& parent, configuration::IConfiguration::Pointer configuration, const QRect& touchscreenGeometry, const QRect& displayGeometry)
     : parent_(parent)
@@ -46,6 +81,7 @@ void InputDevice::start(IInputDeviceEventHandler& eventHandler)
 
     OPENAUTO_LOG(info) << "[InputDevice] start.";
     eventHandler_ = &eventHandler;
+    touchActive_ = false;
     parent_.installEventFilter(this);
     if(qApp != nullptr)
     {
@@ -63,63 +99,245 @@ void InputDevice::stop()
     {
         qApp->removeEventFilter(this);
     }
+    touchActive_ = false;
     eventHandler_ = nullptr;
+}
+
+bool InputDevice::isKeyEventAllowed(QObject* obj, QWidget* activeArea) const
+{
+    if(activeArea == nullptr || !activeArea->isVisible())
+    {
+        return false;
+    }
+
+    if(QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr)
+    {
+        return false;
+    }
+
+    QWidget* activeTopLevel = activeArea->window();
+    if(activeTopLevel == nullptr || !activeTopLevel->isVisible())
+    {
+        return false;
+    }
+
+    QWidget* activeWin = QApplication::activeWindow();
+    if(activeWin != nullptr && activeWin != activeTopLevel)
+    {
+        return false;
+    }
+
+    if(QWidget* targetWidget = qobject_cast<QWidget*>(obj))
+    {
+        return targetWidget->window() == activeTopLevel;
+    }
+
+    if(QWindow* targetWin = qobject_cast<QWindow*>(obj))
+    {
+        QWindow* activeWindowHandle = activeTopLevel->windowHandle();
+        return (activeWindowHandle != nullptr && targetWin == activeWindowHandle) ||
+               isWindowOwnedByActiveArea(targetWin, activeArea);
+    }
+
+    return false;
+}
+
+bool InputDevice::shouldHandleInputEvent(QObject* obj, QWidget* activeArea, const QPointF* localPos, const QPointF* globalPos, QPointF* outAreaPos) const
+{
+    if(activeArea == nullptr || !activeArea->isVisible())
+    {
+        return false;
+    }
+
+    if(QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr)
+    {
+        return false;
+    }
+
+    QWidget* activeTopLevel = activeArea->window();
+    if(activeTopLevel == nullptr || !activeTopLevel->isVisible())
+    {
+        return false;
+    }
+
+    QWindow* activeWindowHandle = activeTopLevel->windowHandle();
+
+    if(QWidget* targetWidget = qobject_cast<QWidget*>(obj))
+    {
+        if(targetWidget->window() != activeTopLevel)
+        {
+            return false;
+        }
+        if((targetWidget != activeArea && !activeArea->isAncestorOf(targetWidget)) || isFloatingHomeWidget(targetWidget))
+        {
+            return false;
+        }
+
+        QPointF areaPos;
+        if(localPos != nullptr)
+        {
+            QPoint offset = targetWidget->mapTo(activeArea, QPoint(0, 0));
+            areaPos = *localPos + QPointF(offset);
+        }
+        else if(globalPos != nullptr)
+        {
+            areaPos = activeArea->mapFromGlobal(*globalPos);
+        }
+        else
+        {
+            return false;
+        }
+
+        if(!activeArea->rect().contains(areaPos.toPoint()))
+        {
+            return false;
+        }
+
+        if(outAreaPos != nullptr)
+        {
+            *outAreaPos = areaPos;
+        }
+        return true;
+    }
+
+    if(QWindow* targetWin = qobject_cast<QWindow*>(obj))
+    {
+        if(activeWindowHandle != nullptr && targetWin == activeWindowHandle)
+        {
+            if(localPos == nullptr)
+            {
+                return false;
+            }
+
+            QPoint winPt = localPos->toPoint();
+            QWidget* hitChild = activeTopLevel->childAt(winPt);
+            if(hitChild == nullptr)
+            {
+                return false;
+            }
+            if((hitChild != activeArea && !activeArea->isAncestorOf(hitChild)) || isFloatingHomeWidget(hitChild))
+            {
+                return false;
+            }
+
+            QPoint areaOriginInWin = activeArea->mapTo(activeTopLevel, QPoint(0, 0));
+            QPointF areaPos = *localPos - QPointF(areaOriginInWin);
+            if(!activeArea->rect().contains(areaPos.toPoint()))
+            {
+                return false;
+            }
+
+            if(outAreaPos != nullptr)
+            {
+                *outAreaPos = areaPos;
+            }
+            return true;
+        }
+
+        if(!isWindowOwnedByActiveArea(targetWin, activeArea))
+        {
+            return false;
+        }
+
+        QPointF areaPos;
+        if(localPos != nullptr)
+        {
+            areaPos = *localPos;
+        }
+        else if(globalPos != nullptr)
+        {
+            areaPos = activeArea->mapFromGlobal(*globalPos);
+        }
+        else
+        {
+            return false;
+        }
+
+        if(!activeArea->rect().contains(areaPos.toPoint()))
+        {
+            return false;
+        }
+
+        if(outAreaPos != nullptr)
+        {
+            *outAreaPos = areaPos;
+        }
+        return true;
+    }
+
+    return false;
 }
 
 bool InputDevice::eventFilter(QObject* obj, QEvent* event)
 {
     std::lock_guard<decltype(mutex_)> lock(mutex_);
 
+    if(event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate)
+    {
+        touchActive_ = false;
+        return QObject::eventFilter(obj, event);
+    }
+
     if(eventHandler_ != nullptr)
     {
+        QWidget* activeArea = qobject_cast<QWidget*>(&parent_);
+
         if(event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)
         {
-            QKeyEvent* key = static_cast<QKeyEvent*>(event);
-            if(!key->isAutoRepeat())
+            if(this->isKeyEventAllowed(obj, activeArea))
             {
-                return this->handleKeyEvent(event, key);
+                QKeyEvent* key = static_cast<QKeyEvent*>(event);
+                if(!key->isAutoRepeat())
+                {
+                    return this->handleKeyEvent(event, key);
+                }
             }
         }
         else if(event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate ||
                 event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel)
         {
-            QWidget* activeArea = qobject_cast<QWidget*>(&parent_);
-            if(activeArea != nullptr && activeArea->isVisible())
+            if(QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr)
             {
-                QWidget* target = qobject_cast<QWidget*>(obj);
-                bool isFloatingHome = false;
-                for(QWidget* p = target; p != nullptr; p = p->parentWidget())
-                {
-                    if(p->objectName() == "FloatingHomeButton" || p->property("isFloatingHome").toBool())
-                    {
-                        isFloatingHome = true;
-                        break;
-                    }
-                }
-                if(isFloatingHome)
-                {
-                    return QObject::eventFilter(obj, event);
-                }
+                touchActive_ = false;
+                return QObject::eventFilter(obj, event);
+            }
 
-                QTouchEvent* te = static_cast<QTouchEvent*>(event);
-                if(!te->points().isEmpty())
+            QTouchEvent* te = static_cast<QTouchEvent*>(event);
+            if(!te->points().isEmpty())
+            {
+                const auto& pt = te->points().first();
+                QPointF localPos = pt.position();
+                QPointF globalPos = pt.globalPosition();
+                QPointF areaPos;
+
+                if(this->shouldHandleInputEvent(obj, activeArea, &localPos, &globalPos, &areaPos))
                 {
-                    QPoint localPt = activeArea->mapFromGlobal(te->points().first().globalPosition().toPoint());
-                    if(activeArea->rect().contains(localPt))
-                    {
-                        touchActive_ = (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate);
-                        return this->handleQTouchEvent(te);
-                    }
+                    touchActive_ = (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate);
+                    return this->handleQTouchEvent(te, areaPos);
                 }
+            }
+
+            if(event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel)
+            {
+                touchActive_ = false;
             }
         }
         else if(event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease ||
                 event->type() == QEvent::MouseMove)
         {
-            QWidget* activeArea = qobject_cast<QWidget*>(&parent_);
-            if(activeArea != nullptr && activeArea->isVisible())
+            if(QApplication::activeModalWidget() != nullptr || QApplication::activePopupWidget() != nullptr)
             {
-                QMouseEvent* me = static_cast<QMouseEvent*>(event);
+                touchActive_ = false;
+                return QObject::eventFilter(obj, event);
+            }
+
+            QMouseEvent* me = static_cast<QMouseEvent*>(event);
+            QPointF localPos = me->position();
+            QPointF globalPos = me->globalPosition();
+            QPointF areaPos;
+
+            if(this->shouldHandleInputEvent(obj, activeArea, &localPos, &globalPos, &areaPos))
+            {
                 if(me->source() == Qt::MouseEventSynthesizedByQt && touchActive_)
                 {
                     if(event->type() == QEvent::MouseButtonRelease)
@@ -129,26 +347,7 @@ bool InputDevice::eventFilter(QObject* obj, QEvent* event)
                     return true;
                 }
 
-                QWidget* target = qobject_cast<QWidget*>(obj);
-                bool isFloatingHome = false;
-                for(QWidget* p = target; p != nullptr; p = p->parentWidget())
-                {
-                    if(p->objectName() == "FloatingHomeButton" || p->property("isFloatingHome").toBool())
-                    {
-                        isFloatingHome = true;
-                        break;
-                    }
-                }
-                if(isFloatingHome)
-                {
-                    return QObject::eventFilter(obj, event);
-                }
-
-                QPoint localPt = activeArea->mapFromGlobal(me->globalPosition().toPoint());
-                if(activeArea->rect().contains(localPt))
-                {
-                    return this->handleMouseEvent(me);
-                }
+                return this->handleMouseEvent(me, areaPos);
             }
         }
     }
@@ -256,7 +455,7 @@ bool InputDevice::handleKeyEvent(QEvent* event, QKeyEvent* key)
     return true;
 }
 
-bool InputDevice::handleQTouchEvent(QTouchEvent* event)
+bool InputDevice::handleQTouchEvent(QTouchEvent* event, const QPointF& areaPos)
 {
     if(!configuration_->getTouchscreenEnabled() || event->points().isEmpty())
     {
@@ -281,25 +480,24 @@ bool InputDevice::handleQTouchEvent(QTouchEvent* event)
     }
 
     QWidget* activeArea = qobject_cast<QWidget*>(&parent_);
-    const auto& pt = event->points().first();
-    QPointF localPos = activeArea ? activeArea->mapFromGlobal(pt.globalPosition()) : pt.position();
 
     float w = activeArea ? activeArea->width() : touchscreenGeometry_.width();
     float h = activeArea ? activeArea->height() : touchscreenGeometry_.height();
     if(w <= 0.0f) w = 1.0f;
     if(h <= 0.0f) h = 1.0f;
 
-    float lx = std::clamp(static_cast<float>(localPos.x()), 0.0f, w);
-    float ly = std::clamp(static_cast<float>(localPos.y()), 0.0f, h);
+    float lx = std::clamp(static_cast<float>(areaPos.x()), 0.0f, w);
+    float ly = std::clamp(static_cast<float>(areaPos.y()), 0.0f, h);
 
     const uint32_t x = std::clamp(static_cast<uint32_t>((lx / w) * displayGeometry_.width()), 0u, static_cast<uint32_t>(displayGeometry_.width() - 1));
     const uint32_t y = std::clamp(static_cast<uint32_t>((ly / h) * displayGeometry_.height()), 0u, static_cast<uint32_t>(displayGeometry_.height() - 1));
 
+    event->accept();
     eventHandler_->onTouchEvent({type, x, y, 0});
     return true;
 }
 
-bool InputDevice::handleMouseEvent(QMouseEvent* mouse)
+bool InputDevice::handleMouseEvent(QMouseEvent* mouse, const QPointF& areaPos)
 {
     if(!configuration_->getTouchscreenEnabled())
     {
@@ -325,15 +523,14 @@ bool InputDevice::handleMouseEvent(QMouseEvent* mouse)
     if(mouse->type() == QEvent::MouseButtonRelease || mouse->buttons().testFlag(Qt::LeftButton))
     {
         QWidget* activeArea = qobject_cast<QWidget*>(&parent_);
-        QPointF localPos = activeArea ? activeArea->mapFromGlobal(mouse->globalPosition()) : mouse->position();
 
         float w = activeArea ? activeArea->width() : touchscreenGeometry_.width();
         float h = activeArea ? activeArea->height() : touchscreenGeometry_.height();
         if(w <= 0.0f) w = 1.0f;
         if(h <= 0.0f) h = 1.0f;
 
-        float lx = std::clamp(static_cast<float>(localPos.x()), 0.0f, w);
-        float ly = std::clamp(static_cast<float>(localPos.y()), 0.0f, h);
+        float lx = std::clamp(static_cast<float>(areaPos.x()), 0.0f, w);
+        float ly = std::clamp(static_cast<float>(areaPos.y()), 0.0f, h);
 
         const uint32_t x = std::clamp(static_cast<uint32_t>((lx / w) * displayGeometry_.width()), 0u, static_cast<uint32_t>(displayGeometry_.width() - 1));
         const uint32_t y = std::clamp(static_cast<uint32_t>((ly / h) * displayGeometry_.height()), 0u, static_cast<uint32_t>(displayGeometry_.height() - 1));
@@ -346,15 +543,21 @@ bool InputDevice::handleMouseEvent(QMouseEvent* mouse)
 
 bool InputDevice::handleTouchEvent(QEvent* event)
 {
+    QWidget* activeArea = qobject_cast<QWidget*>(&parent_);
     if(event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate ||
        event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel)
     {
-        return this->handleQTouchEvent(static_cast<QTouchEvent*>(event));
+        auto* te = static_cast<QTouchEvent*>(event);
+        if(te->points().isEmpty()) return true;
+        QPointF areaPos = activeArea ? activeArea->mapFromGlobal(te->points().first().globalPosition()) : te->points().first().position();
+        return this->handleQTouchEvent(te, areaPos);
     }
     else if(event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease ||
             event->type() == QEvent::MouseMove)
     {
-        return this->handleMouseEvent(static_cast<QMouseEvent*>(event));
+        auto* me = static_cast<QMouseEvent*>(event);
+        QPointF areaPos = activeArea ? activeArea->mapFromGlobal(me->globalPosition()) : me->position();
+        return this->handleMouseEvent(me, areaPos);
     }
     return true;
 }
