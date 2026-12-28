@@ -88,8 +88,8 @@ void Configuration::load()
                                                                                              aasdk::proto::enums::VideoFPS::_60));
 
         videoResolution_ = static_cast<aasdk::proto::enums::VideoResolution::Enum>(iniConfig.get<uint32_t>(cVideoResolutionKey,
-                                                                                                           aasdk::proto::enums::VideoResolution::_480p));
-        screenDPI_ = iniConfig.get<size_t>(cVideoScreenDPIKey, 140);
+                                                                                                           aasdk::proto::enums::VideoResolution::_1080p));
+        screenDPI_ = iniConfig.get<size_t>(cVideoScreenDPIKey, 280);
 
         omxLayerIndex_ = iniConfig.get<int32_t>(cVideoOMXLayerIndexKey, 1);
         videoMargins_ = QRect(0, 0, iniConfig.get<int32_t>(cVideoMarginWidth, 0), iniConfig.get<int32_t>(cVideoMarginHeight, 0));
@@ -130,8 +130,8 @@ void Configuration::reset()
     handednessOfTrafficType_ = HandednessOfTrafficType::LEFT_HAND_DRIVE;
     showClock_ = true;
     videoFPS_ = aasdk::proto::enums::VideoFPS::_60;
-    videoResolution_ = aasdk::proto::enums::VideoResolution::_480p;
-    screenDPI_ = 140;
+    videoResolution_ = aasdk::proto::enums::VideoResolution::_1080p;
+    screenDPI_ = 280;
     omxLayerIndex_ = 1;
     videoMargins_ = QRect(0, 0, 0, 0);
     enableTouchscreen_ = true;

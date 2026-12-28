@@ -47,6 +47,7 @@ public:
     bool hasTouchscreen() const override;
     QRect getTouchscreenGeometry() const override;
     void setTouchscreenGeometry(QRect& touchscreenGeometry);
+    void setDisplayGeometry(const QRect& displayGeometry);
 
 private:
     void setVideoGeometry();

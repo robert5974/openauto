@@ -24,6 +24,7 @@
 #include <QQuickWindow>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <algorithm>
 
 
 namespace openauto {
@@ -311,18 +312,25 @@ void GSTVideoOutput::onStopPlayback() {
 }
 
 void GSTVideoOutput::resize() {
-  OPENAUTO_LOG(info) << "[GSTVideoOutput] Got resize request to "
-                     << videoContainer_->width() << "x"
-                     << videoContainer_->height();
+  if (videoContainer_ == nullptr) {
+    return;
+  }
 
-  if (videoWidget_ != nullptr && videoContainer_ != nullptr) {
+  int containerWidth = videoContainer_->width();
+  int containerHeight = videoContainer_->height();
+  if (containerWidth <= 0 || containerHeight <= 0) {
+    return;
+  }
+
+  OPENAUTO_LOG(info) << "[GSTVideoOutput] Got resize request to "
+                     << containerWidth << "x" << containerHeight;
+
+  if (videoWidget_ != nullptr) {
     videoWidget_->resize(videoContainer_->size());
   }
 
-  int width = 0;
-  int height = 0;
-  int containerWidth = videoContainer_->width();
-  int containerHeight = videoContainer_->height();
+  int width = 1920;
+  int height = 1080;
 
   switch (this->getVideoResolution()) {
   case aasdk::proto::enums::VideoResolution_Enum__1080p:
@@ -341,31 +349,37 @@ void GSTVideoOutput::resize() {
     break;
   }
 
-  double marginWidth = 0;
-  double marginHeight = 0;
+  double marginWidth = 0.0;
+  double marginHeight = 0.0;
 
-  double widthRatio = (double)containerWidth / width;
-  double heightRatio = (double)containerHeight / height;
+  double widthRatio = static_cast<double>(containerWidth) / width;
+  double heightRatio = static_cast<double>(containerHeight) / height;
 
   if (widthRatio > heightRatio) {
     // cropping height
     marginHeight = (widthRatio * height - containerHeight) / widthRatio;
-    marginHeight /= 2;
+    marginHeight /= 2.0;
   } else {
     // cropping width
     marginWidth = (heightRatio * width - containerWidth) / heightRatio;
-    marginWidth /= 2;
+    marginWidth /= 2.0;
   }
 
+  // Round crop margins to even pixel boundaries for YUV420/NV12 chroma alignment
+  int cropW = std::max(0, static_cast<int>(marginWidth) & ~1);
+  int cropH = std::max(0, static_cast<int>(marginHeight) & ~1);
+
   OPENAUTO_LOG(info) << "[GSTVideoOutput] Android Auto is " << width << "x"
-                     << height << ", calculated margins of: " << marginWidth
-                     << "x" << marginHeight;
-  g_object_set(vidCrop_, "top", (int)marginHeight, nullptr);
-  g_object_set(vidCrop_, "bottom", (int)marginHeight, nullptr);
-  g_object_set(vidCrop_, "left", (int)marginWidth, nullptr);
-  g_object_set(vidCrop_, "right", (int)marginWidth, nullptr);
+                     << height << ", calculated margins of: " << cropW
+                     << "x" << cropH;
+  if (vidCrop_ != nullptr) {
+    g_object_set(vidCrop_, "top", cropH, nullptr);
+    g_object_set(vidCrop_, "bottom", cropH, nullptr);
+    g_object_set(vidCrop_, "left", cropW, nullptr);
+    g_object_set(vidCrop_, "right", cropW, nullptr);
+  }
   this->configuration_->setVideoMargins(
-      QRect(0, 0, (int)(marginWidth * 2), (int)(marginHeight * 2)));
+      QRect(0, 0, cropW * 2, cropH * 2));
 }
 
 } // namespace projection

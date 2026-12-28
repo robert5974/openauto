@@ -18,6 +18,7 @@
 
 #include <QApplication>
 #include <QScreen>
+#include <algorithm>
 #include "aasdk/Channel/AV/MediaAudioServiceChannel.hpp"
 #include "aasdk/Channel/AV/SystemAudioServiceChannel.hpp"
 #include "aasdk/Channel/AV/SpeechAudioServiceChannel.hpp"
@@ -197,10 +198,6 @@ void ServiceFactory::setOpacity(unsigned int alpha)
 void ServiceFactory::resize()
 {
     screenGeometry_ = this->mapActiveAreaToGlobal(activeArea_);
-    if(inputDevice_ != nullptr)
-    {
-        inputDevice_->setTouchscreenGeometry(screenGeometry_);
-    }
 #if defined USE_OMX
     if(omxVideoOutput_ != nullptr)
     {
@@ -217,6 +214,28 @@ void ServiceFactory::resize()
         qtVideoOutput_->resize();
     }
 #endif
+    if(inputDevice_ != nullptr)
+    {
+        inputDevice_->setTouchscreenGeometry(screenGeometry_);
+
+        QRect videoGeometry;
+        switch(configuration_->getVideoResolution())
+        {
+        case aasdk::proto::enums::VideoResolution::_720p:
+            videoGeometry = QRect(0, 0, 1280, 720);
+            break;
+        case aasdk::proto::enums::VideoResolution::_1080p:
+            videoGeometry = QRect(0, 0, 1920, 1080);
+            break;
+        default:
+            videoGeometry = QRect(0, 0, 800, 480);
+            break;
+        }
+        const QRect margins = configuration_->getVideoMargins();
+        videoGeometry.setWidth(std::max(1, videoGeometry.width() - margins.width()));
+        videoGeometry.setHeight(std::max(1, videoGeometry.height() - margins.height()));
+        inputDevice_->setDisplayGeometry(videoGeometry);
+    }
 }
 
 void ServiceFactory::setNightMode(bool nightMode)

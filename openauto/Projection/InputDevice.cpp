@@ -440,7 +440,7 @@ bool InputDevice::handleKeyEvent(QEvent* event, QKeyEvent* key)
         break;
 
     default:
-        return true;
+        return false;
     }
 
     const auto& buttonCodes = this->getSupportedButtonCodes();
@@ -574,7 +574,17 @@ QRect InputDevice::getTouchscreenGeometry() const
 
 void InputDevice::setTouchscreenGeometry(QRect& touchscreenGeometry)
 {
+    std::lock_guard<decltype(mutex_)> lock(mutex_);
     touchscreenGeometry_ = touchscreenGeometry;
+}
+
+void InputDevice::setDisplayGeometry(const QRect& displayGeometry)
+{
+    std::lock_guard<decltype(mutex_)> lock(mutex_);
+    if(displayGeometry.width() > 0 && displayGeometry.height() > 0)
+    {
+        displayGeometry_ = displayGeometry;
+    }
 }
 
 IInputDevice::ButtonCodes InputDevice::getSupportedButtonCodes() const
