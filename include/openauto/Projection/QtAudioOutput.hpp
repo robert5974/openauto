@@ -23,10 +23,39 @@
 #include <QAudioFormat>
 #include <QAudioSink>
 #include <QMediaDevices>
-
+#include <QThread>
+#include <atomic>
+#include <memory>
 
 namespace openauto {
 namespace projection {
+
+class QtAudioSinkWorker : public QObject {
+  Q_OBJECT
+
+public:
+  QtAudioSinkWorker(const QAudioFormat &format, size_t bufferCapacity,
+                    size_t frameSize);
+
+  QAudioFormat audioFormat() const { return audioFormat_; }
+  bool openBuffer();
+  void writeBuffer(const aasdk::common::DataConstBuffer &buffer);
+
+public slots:
+  void createAudioOutput();
+  void onStartPlayback();
+  void onStopPlayback();
+  void shutdown();
+
+private slots:
+  void onStateChanged(QAudio::State state);
+
+private:
+  QAudioFormat audioFormat_;
+  SequentialBuffer audioBuffer_;
+  std::unique_ptr<QAudioSink> audioOutput_;
+  std::atomic<bool> playbackActive_{false};
+};
 
 class QtAudioOutput : public QObject, public IAudioOutput {
   Q_OBJECT
@@ -34,6 +63,8 @@ class QtAudioOutput : public QObject, public IAudioOutput {
 public:
   QtAudioOutput(uint32_t channelCount, uint32_t sampleSize,
                 uint32_t sampleRate);
+  ~QtAudioOutput() override;
+
   bool open() override;
   void write(aasdk::messenger::Timestamp::ValueType,
              const aasdk::common::DataConstBuffer &buffer) override;
@@ -46,20 +77,12 @@ public:
 
 signals:
   void startPlayback();
-  void suspendPlayback();
   void stopPlayback();
-
-protected slots:
-  void createAudioOutput();
-  void onStartPlayback();
-  void onSuspendPlayback();
-  void onStopPlayback();
 
 private:
   QAudioFormat audioFormat_;
-  SequentialBuffer audioBuffer_;
-  std::unique_ptr<QAudioSink> audioOutput_;
-  bool playbackStarted_;
+  QThread audioThread_;
+  QtAudioSinkWorker *worker_ = nullptr;
 };
 
 } // namespace projection

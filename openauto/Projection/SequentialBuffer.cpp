@@ -17,14 +17,18 @@
 */
 
 #include "openauto/Projection/SequentialBuffer.hpp"
+#include <QMetaObject>
+#include <QThread>
+#include <algorithm>
 
 namespace openauto
 {
 namespace projection
 {
 
-SequentialBuffer::SequentialBuffer()
-    : data_(aasdk::common::cStaticDataSize)
+SequentialBuffer::SequentialBuffer(size_t capacity, size_t frameSize)
+    : frameSize_(std::max<size_t>(1, frameSize))
+    , data_(std::max<size_t>(frameSize_, (capacity / std::max<size_t>(1, frameSize)) * std::max<size_t>(1, frameSize)))
 {
 }
 
@@ -36,32 +40,110 @@ bool SequentialBuffer::isSequential() const
 bool SequentialBuffer::open(OpenMode mode)
 {
     std::lock_guard<decltype(mutex_)> lock(mutex_);
-
+    data_.clear();
+    readyReadPending_.store(false, std::memory_order_relaxed);
     return QIODevice::open(mode);
+}
+
+void SequentialBuffer::close()
+{
+    {
+        std::lock_guard<decltype(mutex_)> lock(mutex_);
+        data_.clear();
+        readyReadPending_.store(false, std::memory_order_relaxed);
+    }
+    QIODevice::close();
+}
+
+void SequentialBuffer::clear()
+{
+    std::lock_guard<decltype(mutex_)> lock(mutex_);
+    data_.clear();
+    readyReadPending_.store(false, std::memory_order_relaxed);
 }
 
 qint64 SequentialBuffer::readData(char *data, qint64 maxlen)
 {
     std::lock_guard<decltype(mutex_)> lock(mutex_);
 
-    if(data_.empty())
+    if(data_.empty() || maxlen <= 0)
     {
         return 0;
     }
 
-    const auto len = std::min<size_t>(maxlen, data_.size());
+    size_t len = std::min<size_t>(static_cast<size_t>(maxlen), data_.size());
+    if(frameSize_ > 1 && len >= frameSize_)
+    {
+        len = (len / frameSize_) * frameSize_;
+    }
+
     std::copy(data_.begin(), data_.begin() + len, data);
     data_.erase_begin(len);
 
-    return len;
+    return static_cast<qint64>(len);
 }
 
 qint64 SequentialBuffer::writeData(const char *data, qint64 len)
 {
-    std::lock_guard<decltype(mutex_)> lock(mutex_);
+    if(len <= 0 || data == nullptr)
+    {
+        return 0;
+    }
 
-    data_.insert(data_.end(), data, data + len);
-    emit readyRead();
+    {
+        std::lock_guard<decltype(mutex_)> lock(mutex_);
+        const size_t ulen = static_cast<size_t>(len);
+        const size_t cap = data_.capacity();
+
+        if(ulen >= cap)
+        {
+            const size_t keep = (cap / frameSize_) * frameSize_;
+            size_t skip = ulen - keep;
+            if(frameSize_ > 1)
+            {
+                const size_t rem = skip % frameSize_;
+                if(rem != 0)
+                {
+                    skip += (frameSize_ - rem);
+                }
+            }
+            data_.clear();
+            if(skip < ulen)
+            {
+                data_.insert(data_.end(), data + skip, data + ulen);
+            }
+        }
+        else
+        {
+            if(data_.size() + ulen > cap)
+            {
+                const size_t overflow = (data_.size() + ulen) - cap;
+                size_t drop = ((overflow + frameSize_ - 1) / frameSize_) * frameSize_;
+                drop = std::min(drop, data_.size());
+                data_.erase_begin(drop);
+            }
+            data_.insert(data_.end(), data, data + ulen);
+        }
+    }
+
+    if(QThread::currentThread() == this->thread())
+    {
+        emit readyRead();
+    }
+    else if(!readyReadPending_.exchange(true, std::memory_order_acq_rel))
+    {
+        QMetaObject::invokeMethod(
+            this,
+            [this]() {
+                readyReadPending_.store(false, std::memory_order_release);
+                if(this->isOpen())
+                {
+                    emit readyRead();
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
     return len;
 }
 
@@ -75,7 +157,6 @@ qint64 SequentialBuffer::pos() const
     return 0;
 }
 
-
 bool SequentialBuffer::seek(qint64)
 {
     return false;
@@ -88,15 +169,19 @@ bool SequentialBuffer::atEnd() const
 
 bool SequentialBuffer::reset()
 {
-    data_.clear();
+    this->clear();
     return true;
 }
 
 qint64 SequentialBuffer::bytesAvailable() const
 {
-    std::lock_guard<decltype(mutex_)> lock(mutex_);
+    if(!this->isOpen())
+    {
+        return 0;
+    }
 
-    return QIODevice::bytesAvailable() + std::max<qint64>(1, data_.size());
+    std::lock_guard<decltype(mutex_)> lock(mutex_);
+    return QIODevice::bytesAvailable() + std::max<qint64>(1, static_cast<qint64>(data_.size()));
 }
 
 bool SequentialBuffer::canReadLine() const

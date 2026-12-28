@@ -18,14 +18,33 @@
 
 #include "openauto/Projection/RtAudioOutput.hpp"
 #include "OpenautoLog.hpp"
+#include <algorithm>
+#include <cstring>
 
 namespace openauto {
 namespace projection {
 
+namespace {
+size_t calcFrameSize(uint32_t channelCount, uint32_t sampleSize) {
+  return std::max<size_t>(1, static_cast<size_t>(channelCount) *
+                                 std::max<size_t>(1, sampleSize / 8));
+}
+
+size_t calcAudioBufferCapacity(uint32_t channelCount, uint32_t sampleSize,
+                               uint32_t sampleRate) {
+  const size_t frameSize = calcFrameSize(channelCount, sampleSize);
+  const size_t bytesPerSec = frameSize * std::max<uint32_t>(8000, sampleRate);
+  return std::max<size_t>(16384, (bytesPerSec * 300) / 1000);
+}
+} // namespace
+
 RtAudioOutput::RtAudioOutput(uint32_t channelCount, uint32_t sampleSize,
                              uint32_t sampleRate)
     : channelCount_(channelCount), sampleSize_(sampleSize),
-      sampleRate_(sampleRate) {
+      sampleRate_(sampleRate),
+      audioBuffer_(
+          calcAudioBufferCapacity(channelCount, sampleSize, sampleRate),
+          calcFrameSize(channelCount, sampleSize)) {
   std::vector<RtAudio::Api> apis;
   RtAudio::getCompiledApi(apis);
   dac_ = std::find(apis.begin(), apis.end(), RtAudio::LINUX_PULSE) == apis.end()
@@ -55,7 +74,7 @@ bool RtAudioOutput::open() {
                           << dac_->getErrorText();
       return false;
     }
-    return audioBuffer_.open(QIODevice::ReadWrite);
+    return audioBuffer_.open(QIODevice::ReadWrite | QIODevice::Unbuffered);
   } else {
     OPENAUTO_LOG(error) << "[RtAudioOutput] No output devices found.";
   }
@@ -65,7 +84,9 @@ bool RtAudioOutput::open() {
 
 void RtAudioOutput::write(aasdk::messenger::Timestamp::ValueType timestamp,
                           const aasdk::common::DataConstBuffer &buffer) {
-  audioBuffer_.write(reinterpret_cast<const char *>(buffer.cdata), buffer.size);
+  (void)timestamp;
+  audioBuffer_.write(reinterpret_cast<const char *>(buffer.cdata),
+                     static_cast<qint64>(buffer.size));
 }
 
 void RtAudioOutput::start() {
@@ -83,6 +104,7 @@ void RtAudioOutput::stop() {
   std::lock_guard<decltype(mutex_)> lock(mutex_);
 
   this->doSuspend();
+  audioBuffer_.clear();
 
   if (dac_->isStreamOpen()) {
     dac_->closeStream();
@@ -90,7 +112,10 @@ void RtAudioOutput::stop() {
 }
 
 void RtAudioOutput::suspend() {
-  // not needed
+  std::lock_guard<decltype(mutex_)> lock(mutex_);
+
+  this->doSuspend();
+  audioBuffer_.clear();
 }
 
 uint32_t RtAudioOutput::getSampleSize() const { return sampleSize_; }
@@ -113,12 +138,16 @@ int RtAudioOutput::audioBufferReadHandler(void *outputBuffer, void *inputBuffer,
                                           double streamTime,
                                           RtAudioStreamStatus status,
                                           void *userData) {
+  (void)inputBuffer;
+  (void)streamTime;
+  (void)status;
   RtAudioOutput *self = static_cast<RtAudioOutput *>(userData);
-  std::lock_guard<decltype(self->mutex_)> lock(self->mutex_);
 
   const auto bufferSize =
       nBufferFrames * (self->sampleSize_ / 8) * self->channelCount_;
-  self->audioBuffer_.read(reinterpret_cast<char *>(outputBuffer), bufferSize);
+  std::memset(outputBuffer, 0, bufferSize);
+  self->audioBuffer_.read(reinterpret_cast<char *>(outputBuffer),
+                          static_cast<qint64>(bufferSize));
   return 0;
 }
 

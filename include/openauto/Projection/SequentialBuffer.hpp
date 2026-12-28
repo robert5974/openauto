@@ -19,6 +19,7 @@
 #pragma once
 
 #include <QIODevice>
+#include <atomic>
 #include <mutex>
 #include <boost/circular_buffer.hpp>
 #include "aasdk/Common/Data.hpp"
@@ -31,13 +32,15 @@ namespace projection
 class SequentialBuffer: public QIODevice
 {
 public:
-    SequentialBuffer();
+    explicit SequentialBuffer(size_t capacity = aasdk::common::cStaticDataSize, size_t frameSize = 1);
     bool isSequential() const override;
     qint64 size() const override;
     qint64 pos() const override;
     bool seek(qint64 pos) override;
     bool atEnd() const override;
     bool reset() override;
+    void close() override;
+    void clear();
     bool canReadLine() const override;
     qint64 bytesAvailable() const override;
     bool open(OpenMode mode) override;
@@ -47,8 +50,10 @@ protected:
     qint64 writeData(const char *data, qint64 len) override;
 
 private:
+    size_t frameSize_;
     boost::circular_buffer<aasdk::common::Data::value_type> data_;
     mutable std::mutex mutex_;
+    std::atomic<bool> readyReadPending_{false};
 };
 
 }
