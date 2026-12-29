@@ -26,11 +26,25 @@ namespace openauto {
 namespace projection {
 
 QtAudioSinkWorker::QtAudioSinkWorker(const QAudioFormat &format,
-                                     size_t bufferCapacity, size_t frameSize)
+                                     size_t bufferCapacity, size_t frameSize,
+                                     size_t prebufferBytes,
+                                     int prebufferTimeoutMs)
     : QObject(nullptr), audioFormat_(format),
-      audioBuffer_(bufferCapacity, frameSize) {}
+      audioBuffer_(bufferCapacity, frameSize), prebufferBytes_(prebufferBytes),
+      prebufferTimeoutMs_(prebufferTimeoutMs) {}
 
 void QtAudioSinkWorker::createAudioOutput() {
+  if (!prebufferTimer_) {
+    prebufferTimer_ = new QTimer(this);
+    prebufferTimer_->setSingleShot(true);
+    connect(prebufferTimer_, &QTimer::timeout, this, [this]() {
+      if (playbackActive_.load(std::memory_order_acquire) &&
+          prebuffering_.exchange(false, std::memory_order_acq_rel)) {
+        startSinkInternal();
+      }
+    });
+  }
+
   QAudioDevice device = QMediaDevices::defaultAudioOutput();
   if (device.isNull()) {
     OPENAUTO_LOG(error) << "[QtAudioOutput] No default audio output device.";
@@ -57,10 +71,13 @@ void QtAudioSinkWorker::createAudioOutput() {
 
   audioOutput_ = std::make_unique<QAudioSink>(device, audioFormat_);
 
-  // ~100ms sink buffer gives smooth playback under PipeWire/PulseAudio without high A/V latency
+  // ~200ms sink buffer for media (48kHz) rides through 60fps Wi-Fi video bursts;
+  // ~100ms for 16kHz speech/system keeps prompts responsive.
   const qint64 bytesPerSec = audioFormat_.bytesForDuration(1000000);
+  const int targetMs = (audioFormat_.sampleRate() >= 44100) ? 200 : 100;
+  const qint64 minBytes = (audioFormat_.sampleRate() >= 44100) ? 16384 : 8192;
   const qint64 sinkBufferBytes =
-      std::max<qint64>(8192, (bytesPerSec * 100) / 1000);
+      std::max<qint64>(minBytes, (bytesPerSec * targetMs) / 1000);
   audioOutput_->setBufferSize(sinkBufferBytes);
 
   connect(audioOutput_.get(), &QAudioSink::stateChanged, this,
@@ -75,6 +92,24 @@ bool QtAudioSinkWorker::openBuffer() {
   return audioBuffer_.open(QIODevice::ReadWrite | QIODevice::Unbuffered);
 }
 
+uint64_t QtAudioSinkWorker::beginStart() {
+  const uint64_t gen =
+      streamGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  playbackActive_.store(true, std::memory_order_release);
+  prebuffering_.store(prebufferBytes_ > 0, std::memory_order_release);
+  return gen;
+}
+
+uint64_t QtAudioSinkWorker::beginStop() {
+  const uint64_t gen =
+      streamGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  playbackActive_.store(false, std::memory_order_release);
+  prebuffering_.store(false, std::memory_order_release);
+  // Clear synchronously BEFORE any new song packets can arrive from asio strand
+  audioBuffer_.clear();
+  return gen;
+}
+
 void QtAudioSinkWorker::writeBuffer(
     const aasdk::common::DataConstBuffer &buffer) {
   if (buffer.cdata == nullptr || buffer.size == 0) {
@@ -82,10 +117,45 @@ void QtAudioSinkWorker::writeBuffer(
   }
   audioBuffer_.write(reinterpret_cast<const char *>(buffer.cdata),
                      static_cast<qint64>(buffer.size));
+
+  if (playbackActive_.load(std::memory_order_acquire) &&
+      prebuffering_.load(std::memory_order_acquire) &&
+      audioBuffer_.bufferedBytes() >= prebufferBytes_) {
+    if (prebuffering_.exchange(false, std::memory_order_acq_rel)) {
+      const uint64_t gen = streamGeneration_.load(std::memory_order_acquire);
+      QMetaObject::invokeMethod(this, "onStartSinkNow", Qt::QueuedConnection,
+                                Q_ARG(quint64, gen));
+    }
+  }
 }
 
-void QtAudioSinkWorker::onStartPlayback() {
-  playbackActive_.store(true, std::memory_order_release);
+void QtAudioSinkWorker::startSinkInternal() {
+  if (prebufferTimer_) {
+    prebufferTimer_->stop();
+  }
+  if (!playbackActive_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (!audioOutput_) {
+    createAudioOutput();
+  }
+  if (!audioOutput_) {
+    return;
+  }
+  if (!audioBuffer_.isOpen()) {
+    audioBuffer_.open(QIODevice::ReadWrite | QIODevice::Unbuffered);
+  }
+  if (audioOutput_->state() != QAudio::ActiveState) {
+    audioOutput_->start(&audioBuffer_);
+  } else if (audioBuffer_.bufferedBytes() > 0) {
+    audioBuffer_.notifyReadyRead();
+  }
+}
+
+void QtAudioSinkWorker::onStartPlayback(quint64 generation) {
+  if (generation != streamGeneration_.load(std::memory_order_acquire)) {
+    return;
+  }
 
   if (!audioOutput_) {
     createAudioOutput();
@@ -93,28 +163,48 @@ void QtAudioSinkWorker::onStartPlayback() {
   if (!audioOutput_) {
     return;
   }
-
   if (!audioBuffer_.isOpen()) {
     audioBuffer_.open(QIODevice::ReadWrite | QIODevice::Unbuffered);
   }
 
-  if (audioOutput_->state() != QAudio::ActiveState) {
-    audioOutput_->start(&audioBuffer_);
+  if (!prebuffering_.load(std::memory_order_acquire) ||
+      audioBuffer_.bufferedBytes() >= prebufferBytes_) {
+    prebuffering_.store(false, std::memory_order_release);
+    startSinkInternal();
+  } else if (prebufferTimer_) {
+    prebufferTimer_->start(prebufferTimeoutMs_);
   }
 }
 
-void QtAudioSinkWorker::onStopPlayback() {
-  playbackActive_.store(false, std::memory_order_release);
+void QtAudioSinkWorker::onStartSinkNow(quint64 generation) {
+  if (generation != streamGeneration_.load(std::memory_order_acquire)) {
+    return;
+  }
+  startSinkInternal();
+}
 
+void QtAudioSinkWorker::onStopPlayback(quint64 generation) {
+  // Never stop or wipe the buffer if a newer start() already arrived
+  if (generation != streamGeneration_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (prebufferTimer_) {
+    prebufferTimer_->stop();
+  }
   if (audioOutput_ && audioOutput_->state() != QAudio::StoppedState) {
     audioOutput_->stop();
   }
-  // Flush any buffered stale PCM so next track/resume stays in sync with track status & video
   audioBuffer_.clear();
 }
 
 void QtAudioSinkWorker::shutdown() {
+  streamGeneration_.fetch_add(1, std::memory_order_acq_rel);
   playbackActive_.store(false, std::memory_order_release);
+  prebuffering_.store(false, std::memory_order_release);
+  if (prebufferTimer_) {
+    prebufferTimer_->stop();
+  }
   if (audioOutput_) {
     audioOutput_->stop();
     audioOutput_.reset();
@@ -124,9 +214,14 @@ void QtAudioSinkWorker::shutdown() {
 
 void QtAudioSinkWorker::onStateChanged(QAudio::State state) {
   if (state == QAudio::IdleState &&
-      playbackActive_.load(std::memory_order_acquire) && audioOutput_) {
-    OPENAUTO_LOG(debug) << "[QtAudioOutput] Sink entered IdleState (underrun); "
-                           "waiting for incoming packets.";
+      playbackActive_.load(std::memory_order_acquire) &&
+      !prebuffering_.load(std::memory_order_acquire) && audioOutput_) {
+    if (audioBuffer_.bufferedBytes() > 0) {
+      audioBuffer_.notifyReadyRead();
+    } else {
+      OPENAUTO_LOG(debug) << "[QtAudioOutput] Sink entered IdleState (underrun); "
+                             "waiting for incoming packets.";
+    }
   }
 }
 
@@ -150,11 +245,17 @@ QtAudioOutput::QtAudioOutput(uint32_t channelCount, uint32_t sampleSize,
       std::max<size_t>(1, bytesPerSample * std::max<uint32_t>(1, channelCount));
   const size_t bytesPerSec =
       frameSize * std::max<uint32_t>(8000, sampleRate);
-  // Bounded ~300ms jitter buffer prevents multi-second A/V & track progress drift
+  // Bounded ~800ms jitter buffer absorbs track-start & Wi-Fi bursts without dropping opening audio
   const size_t bufferCapacity =
-      std::max<size_t>(16384, (bytesPerSec * 300) / 1000);
+      std::max<size_t>(32768, (bytesPerSec * 800) / 1000);
+  // Pre-buffer 60ms for media (48kHz) / 20ms for speech & chimes (16kHz) before starting sink
+  const size_t prebufferMs = (sampleRate >= 44100) ? 60 : 20;
+  const int prebufferTimeoutMs = (sampleRate >= 44100) ? 100 : 40;
+  const size_t prebufferBytes =
+      ((bytesPerSec * prebufferMs / 1000) / frameSize) * frameSize;
 
-  worker_ = new QtAudioSinkWorker(audioFormat_, bufferCapacity, frameSize);
+  worker_ = new QtAudioSinkWorker(audioFormat_, bufferCapacity, frameSize,
+                                  prebufferBytes, prebufferTimeoutMs);
   worker_->moveToThread(&audioThread_);
 
   connect(this, &QtAudioOutput::startPlayback, worker_,
@@ -164,7 +265,7 @@ QtAudioOutput::QtAudioOutput(uint32_t channelCount, uint32_t sampleSize,
 
   audioThread_.setObjectName(
       QString("QtAudioOutput_%1Hz").arg(sampleRate));
-  audioThread_.start(QThread::InheritPriority);
+  audioThread_.start(QThread::HighPriority);
 
   QMetaObject::invokeMethod(worker_, "createAudioOutput",
                             Qt::BlockingQueuedConnection);
@@ -204,12 +305,24 @@ void QtAudioOutput::write(aasdk::messenger::Timestamp::ValueType,
   }
 }
 
-void QtAudioOutput::start() { emit startPlayback(); }
+void QtAudioOutput::start() {
+  if (worker_ != nullptr) {
+    emit startPlayback(worker_->beginStart());
+  }
+}
 
-void QtAudioOutput::stop() { emit stopPlayback(); }
+void QtAudioOutput::stop() {
+  if (worker_ != nullptr) {
+    emit stopPlayback(worker_->beginStop());
+  }
+}
 
-// Stop and flush buffer on suspend (matching HUDIY) so stale PCM never desyncs playback
-void QtAudioOutput::suspend() { emit stopPlayback(); }
+// Stop and flush synchronously on suspend (generation-guarded) so stale PCM never desyncs playback
+void QtAudioOutput::suspend() {
+  if (worker_ != nullptr) {
+    emit stopPlayback(worker_->beginStop());
+  }
+}
 
 uint32_t QtAudioOutput::getSampleSize() const {
   return static_cast<uint32_t>(audioFormat_.bytesPerSample() * 8);

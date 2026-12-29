@@ -62,6 +62,36 @@ void SequentialBuffer::clear()
     readyReadPending_.store(false, std::memory_order_relaxed);
 }
 
+size_t SequentialBuffer::bufferedBytes() const
+{
+    std::lock_guard<decltype(mutex_)> lock(mutex_);
+    return data_.size();
+}
+
+void SequentialBuffer::notifyReadyRead()
+{
+    if(QThread::currentThread() == this->thread())
+    {
+        if(this->isOpen())
+        {
+            emit readyRead();
+        }
+    }
+    else if(!readyReadPending_.exchange(true, std::memory_order_acq_rel))
+    {
+        QMetaObject::invokeMethod(
+            this,
+            [this]() {
+                readyReadPending_.store(false, std::memory_order_release);
+                if(this->isOpen())
+                {
+                    emit readyRead();
+                }
+            },
+            Qt::QueuedConnection);
+    }
+}
+
 qint64 SequentialBuffer::readData(char *data, qint64 maxlen)
 {
     std::lock_guard<decltype(mutex_)> lock(mutex_);
@@ -126,23 +156,7 @@ qint64 SequentialBuffer::writeData(const char *data, qint64 len)
         }
     }
 
-    if(QThread::currentThread() == this->thread())
-    {
-        emit readyRead();
-    }
-    else if(!readyReadPending_.exchange(true, std::memory_order_acq_rel))
-    {
-        QMetaObject::invokeMethod(
-            this,
-            [this]() {
-                readyReadPending_.store(false, std::memory_order_release);
-                if(this->isOpen())
-                {
-                    emit readyRead();
-                }
-            },
-            Qt::QueuedConnection);
-    }
+    this->notifyReadyRead();
 
     return len;
 }

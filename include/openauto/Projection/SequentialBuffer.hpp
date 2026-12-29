@@ -41,6 +41,8 @@ public:
     bool reset() override;
     void close() override;
     void clear();
+    size_t bufferedBytes() const;
+    void notifyReadyRead();
     bool canReadLine() const override;
     qint64 bytesAvailable() const override;
     bool open(OpenMode mode) override;

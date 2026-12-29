@@ -18,11 +18,35 @@
 
 #include "openauto/Configuration/Configuration.hpp"
 #include "OpenautoLog.hpp"
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 
 namespace openauto
 {
 namespace configuration
 {
+
+namespace
+{
+std::string resolveConfigFilePath(const std::string& defaultName)
+{
+    if(QCoreApplication::instance() != nullptr)
+    {
+        QDir dir(QCoreApplication::applicationDirPath());
+        if(dir.dirName() == "bin")
+        {
+            dir.cdUp();
+        }
+        QFileInfo dirInfo(dir.absolutePath());
+        if(dirInfo.isWritable())
+        {
+            return dir.filePath(QString::fromStdString(defaultName)).toStdString();
+        }
+    }
+    return defaultName;
+}
+}
 
 const std::string Configuration::cConfigFileName = "openauto.ini";
 
@@ -75,10 +99,11 @@ Configuration::Configuration()
 void Configuration::load()
 {
     boost::property_tree::ptree iniConfig;
+    const std::string configPath = resolveConfigFilePath(cConfigFileName);
 
     try
     {
-        boost::property_tree::ini_parser::read_ini(cConfigFileName, iniConfig);
+        boost::property_tree::ini_parser::read_ini(configPath, iniConfig);
 
         handednessOfTrafficType_ = static_cast<HandednessOfTrafficType>(iniConfig.get<uint32_t>(cGeneralHandednessOfTrafficTypeKey,
                                                                                                 static_cast<uint32_t>(HandednessOfTrafficType::LEFT_HAND_DRIVE)));
@@ -118,7 +143,7 @@ void Configuration::load()
     }
     catch(const boost::property_tree::ini_parser_error& e)
     {
-        OPENAUTO_LOG(warning) << "[Configuration] failed to read configuration file: " << cConfigFileName
+        OPENAUTO_LOG(warning) << "[Configuration] failed to read configuration file: " << configPath
                             << ", error: " << e.what()
                             << ". Using default configuration.";
         this->reset();
@@ -176,7 +201,8 @@ void Configuration::save()
     iniConfig.put<std::string>(cWifiMAC, wifiMAC_);
     iniConfig.put<bool>(cAutoconnectBluetooth, autoconnectBluetooth_);
     iniConfig.put<std::string>(cLastBluetoothPair, lastBluetoothPair_);
-    boost::property_tree::ini_parser::write_ini(cConfigFileName, iniConfig);
+    const std::string configPath = resolveConfigFilePath(cConfigFileName);
+    boost::property_tree::ini_parser::write_ini(configPath, iniConfig);
 }
 
 void Configuration::setHandednessOfTrafficType(HandednessOfTrafficType value)

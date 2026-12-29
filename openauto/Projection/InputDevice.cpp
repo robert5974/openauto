@@ -569,7 +569,9 @@ bool InputDevice::hasTouchscreen() const
 
 QRect InputDevice::getTouchscreenGeometry() const
 {
-    return touchscreenGeometry_;
+    // Report displayGeometry_ (AA video resolution minus margins) so Android Auto's
+    // touch_screen_config matches the exact coordinate space sent by handleQTouchEvent / handleMouseEvent.
+    return displayGeometry_;
 }
 
 void InputDevice::setTouchscreenGeometry(QRect& touchscreenGeometry)

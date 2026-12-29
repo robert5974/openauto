@@ -289,6 +289,8 @@ void GSTVideoOutput::onStartPlayback() {
   videoWidget_->show();
   videoWidget_->setFocus();
   QCoreApplication::processEvents();
+  QTimer::singleShot(50, this, &GSTVideoOutput::resize);
+  QTimer::singleShot(250, this, &GSTVideoOutput::resize);
   this->tryStartPipeline();
 }
 
@@ -326,7 +328,10 @@ void GSTVideoOutput::resize() {
                      << containerWidth << "x" << containerHeight;
 
   if (videoWidget_ != nullptr) {
-    videoWidget_->resize(videoContainer_->size());
+    videoWidget_->setGeometry(videoContainer_->rect());
+    if (QQuickItem *rootObj = videoWidget_->rootObject()) {
+      rootObj->setSize(QSizeF(containerWidth, containerHeight));
+    }
   }
 
   int width = 1920;

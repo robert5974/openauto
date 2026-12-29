@@ -24,7 +24,9 @@
 #include <QAudioSink>
 #include <QMediaDevices>
 #include <QThread>
+#include <QTimer>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
 namespace openauto {
@@ -35,26 +37,37 @@ class QtAudioSinkWorker : public QObject {
 
 public:
   QtAudioSinkWorker(const QAudioFormat &format, size_t bufferCapacity,
-                    size_t frameSize);
+                    size_t frameSize, size_t prebufferBytes,
+                    int prebufferTimeoutMs);
 
   QAudioFormat audioFormat() const { return audioFormat_; }
   bool openBuffer();
   void writeBuffer(const aasdk::common::DataConstBuffer &buffer);
+  uint64_t beginStart();
+  uint64_t beginStop();
 
 public slots:
   void createAudioOutput();
-  void onStartPlayback();
-  void onStopPlayback();
+  void onStartPlayback(quint64 generation);
+  void onStartSinkNow(quint64 generation);
+  void onStopPlayback(quint64 generation);
   void shutdown();
 
 private slots:
   void onStateChanged(QAudio::State state);
 
 private:
+  void startSinkInternal();
+
   QAudioFormat audioFormat_;
   SequentialBuffer audioBuffer_;
   std::unique_ptr<QAudioSink> audioOutput_;
+  QTimer *prebufferTimer_ = nullptr;
+  size_t prebufferBytes_ = 0;
+  int prebufferTimeoutMs_ = 80;
   std::atomic<bool> playbackActive_{false};
+  std::atomic<bool> prebuffering_{false};
+  std::atomic<uint64_t> streamGeneration_{0};
 };
 
 class QtAudioOutput : public QObject, public IAudioOutput {
@@ -76,8 +89,8 @@ public:
   uint32_t getSampleRate() const override;
 
 signals:
-  void startPlayback();
-  void stopPlayback();
+  void startPlayback(quint64 generation);
+  void stopPlayback(quint64 generation);
 
 private:
   QAudioFormat audioFormat_;
